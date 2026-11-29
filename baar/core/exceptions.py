@@ -9,9 +9,14 @@ class BudgetExhausted(RuntimeError):
     string-matching RuntimeError.
     """
 
-    def __init__(self, message: str, remaining: float = 0.0, partial_result: "str | None" = None):
+    def __init__(self, message: str, remaining: float = 0.0, partial_result: "str | None" = None,
+                 scope: "str | None" = None):
+        if scope:
+            message = f'{message} [limit "{scope}" reached]'
         super().__init__(message)
         self.remaining = remaining
+        # The BudgetLimit that ran out (e.g. "user:alice"); None for the run's own budget.
+        self.scope = scope
         # With WindDown: the final call's answer, so the run ends with a result.
         self.partial_result = partial_result
 

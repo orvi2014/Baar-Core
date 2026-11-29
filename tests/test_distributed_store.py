@@ -31,6 +31,8 @@ def _ns() -> str:
 
 def make_store(kind: str, tmp_path, namespace=None):
     ns = namespace or _ns()
+    if kind == "memory":
+        return MemoryBudgetStore().for_namespace(ns)
     if kind == "sqlite":
         return SQLiteBudgetStore(str(tmp_path / "b.db"), namespace=ns)
     if kind == "fakeredis":
@@ -50,7 +52,7 @@ def make_store(kind: str, tmp_path, namespace=None):
     raise AssertionError(kind)
 
 
-LEASE_STORES = ["sqlite", "fakeredis", "redis", "postgres"]
+LEASE_STORES = ["memory", "sqlite", "fakeredis", "redis", "postgres"]
 SHARED_STORES = ["sqlite", "redis", "postgres"]   # visible to other processes
 
 
@@ -164,9 +166,35 @@ def test_same_namespace_is_one_budget(tmp_path):
     assert b.get_reserved() == pytest.approx(0.6)
 
 
+class _OldStyleStore(BudgetStore):
+    """A custom store written before leases: only the original five methods."""
+
+    def __init__(self):
+        self._spent = 0.0
+
+    def get_spent(self):
+        return self._spent
+
+    def add_spent(self, amount):
+        self._spent += amount
+        return self._spent
+
+    def set_spent(self, value):
+        self._spent = value
+
+    def reset(self):
+        self._spent = 0.0
+
+    def atomic_check_and_reserve(self, total_budget, amount):
+        if self._spent + amount <= total_budget:
+            self._spent += amount
+            return True
+        return False
+
+
 def test_fallback_store_without_leases():
     """A custom store that only implements the old methods still works."""
-    store = MemoryBudgetStore()
+    store = _OldStyleStore()
     assert not store.supports_leases
     lease = store.reserve_lease(1.0, 0.4, ttl=60)
     assert lease is not None and store.get_spent() == pytest.approx(0.4)

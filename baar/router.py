@@ -27,7 +27,7 @@ from baar.runlog import RunLogWriter, RunOutcome, new_run_id
 from baar.core.awareness import BudgetStatus, WindDown, add_note, DEFAULT_WRAP_UP
 from baar.core.cache import cached_tokens
 from baar.core.budget import (
-    BudgetTracker, BudgetExceeded, BudgetWindow, Alert, Reservation, DEFAULT_LEASE_TTL,
+    BudgetTracker, BudgetExceeded, BudgetLimit, BudgetWindow, Alert, Reservation, DEFAULT_LEASE_TTL,
 )
 from baar.core.exceptions import TaskRejected, BudgetExhausted, PolicyViolation
 from baar.core.models import StepResult, RoutingLog
@@ -334,6 +334,7 @@ class BAARConfig:
     domain_model_overrides: Optional[dict] = None  # {"code": "gpt-4o"} etc.
     call_timeout: Optional[float] = None
     lease_ttl: Optional[float] = None  # seconds a reservation outlives a dead worker
+    limits: Optional[List[BudgetLimit]] = None  # tenant/team/user caps shared by many runs
     routing_timeout: Optional[float] = None
     max_consecutive_errors: int = 1
     arun_concurrency: int = 1
@@ -430,6 +431,7 @@ class BAARRouter:
         domain_model_overrides: Optional[dict] = None,
         call_timeout: Optional[float] = None,
         lease_ttl: Optional[float] = None,
+        limits: Optional[List[BudgetLimit]] = None,
         routing_timeout: Optional[float] = None,
         max_consecutive_errors: int = 1,
         arun_concurrency: int = 1,
@@ -483,6 +485,7 @@ class BAARRouter:
             domain_model_overrides=domain_model_overrides,
             call_timeout=call_timeout,
             lease_ttl=lease_ttl,
+            limits=limits,
             routing_timeout=routing_timeout,
             max_consecutive_errors=max_consecutive_errors,
             arun_concurrency=arun_concurrency,
@@ -617,6 +620,7 @@ class BAARRouter:
             window=config.window,
             alerts=config.alerts,
             lease_ttl=_lease_ttl(config.lease_ttl, config.call_timeout),
+            limits=config.limits,
         )
         self._router = Router(
             small_model=config.small_model,
@@ -706,6 +710,28 @@ class BAARRouter:
     @property
     def budget(self) -> float:
         return self._tracker.total_budget
+
+    @property
+    def reserved(self) -> float:
+        """Money held right now by this run's calls in flight (and other workers' on a shared store)."""
+        return self._tracker.reserved
+
+    def budget_summary(self) -> dict:
+        """
+        Spend, held and remaining money for the run, plus one entry per
+        BudgetLimit under ``"limits"``. ``remaining`` is the least left across
+        all of them; ``binding_limit`` names the limit that is tightest, if any.
+        """
+        t = self._tracker
+        held = t.reserved
+        return {
+            "budget": t.total_budget,
+            "spent": round(t.spent - held, 8),   # charged; money held by calls in flight is "reserved"
+            "reserved": round(held, 8),
+            "remaining": round(t.remaining, 8),
+            "binding_limit": t.binding_scope,
+            "limits": t.limits_summary(),
+        }
 
     @property
     def log(self) -> RoutingLog:
@@ -833,6 +859,7 @@ class BAARRouter:
                 f"budget too low (${self.remaining:.6f}) for a useful response "
                 f"on {self.small_model}. Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             ) from e
         estimated_small_floor = self._tracker.estimate_cost(
             self.small_model, small_plan.prompt_tokens, small_plan.completion_tokens
@@ -847,6 +874,7 @@ class BAARRouter:
                 f"(configured floor ${self._min_cost_threshold:.6f}). "
                 "Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             )
 
         # ── 1. Cheapest-call affordability check ──────────────────────────────
@@ -860,6 +888,7 @@ class BAARRouter:
                 f"budget too low (${self.remaining:.6f}) for the cheapest safe call "
                 f"on {self.small_model}. Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             ) from e
 
         # ── 2. Routing Decision ────────────────────────────────────────────────
@@ -1067,6 +1096,7 @@ class BAARRouter:
                 f"budget too low (${self.remaining:.6f}) for a useful response "
                 f"on {self.small_model}. Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             ) from e
         estimated_small_floor = self._tracker.estimate_cost(
             self.small_model, small_plan.prompt_tokens, small_plan.completion_tokens
@@ -1081,6 +1111,7 @@ class BAARRouter:
                 f"(configured floor ${self._min_cost_threshold:.6f}). "
                 "Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             )
 
         try:
@@ -1093,6 +1124,7 @@ class BAARRouter:
                 f"budget too low (${self.remaining:.6f}) for the cheapest safe call "
                 f"on {self.small_model}. Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             ) from e
 
         # ── 1. Routing ─────────────────────────────────────────────────────────
@@ -1398,6 +1430,7 @@ class BAARRouter:
                 f"budget too low (${self.remaining:.6f}) for a useful response "
                 f"on {self.small_model}. Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             ) from e
         estimated_small_floor = self._tracker.estimate_cost(
             self.small_model, small_plan.prompt_tokens, small_plan.completion_tokens
@@ -1412,6 +1445,7 @@ class BAARRouter:
                 f"(configured floor ${self._min_cost_threshold:.6f}). "
                 "Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             )
 
         # ── 1. Cheapest-call affordability check ──────────────────────────────
@@ -1425,6 +1459,7 @@ class BAARRouter:
                 f"budget too low (${self.remaining:.6f}) for the cheapest safe call "
                 f"on {self.small_model}. Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             ) from e
 
         # ── 2. Routing Decision (async — doesn't block event loop) ────────────
@@ -1638,6 +1673,7 @@ class BAARRouter:
                 f"budget too low (${self.remaining:.6f}) for a useful response "
                 f"on {self.small_model}. Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             ) from e
         estimated_small_floor = self._tracker.estimate_cost(
             self.small_model, small_plan.prompt_tokens, small_plan.completion_tokens
@@ -1652,6 +1688,7 @@ class BAARRouter:
                 f"(configured floor ${self._min_cost_threshold:.6f}). "
                 "Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             )
 
         try:
@@ -1664,6 +1701,7 @@ class BAARRouter:
                 f"budget too low (${self.remaining:.6f}) for the cheapest safe call "
                 f"on {self.small_model}. Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=self._tracker.binding_scope,
             ) from e
 
         decision = await self._router.adecide(
@@ -1988,6 +2026,7 @@ class BAARRouter:
                     "Wind-down: the final call was already made. Its answer is in .partial_result; "
                     "no network call was made.",
                     remaining=self.remaining,
+                    scope=self._tracker.binding_scope,
                     partial_result=self._final_answer,
                 )
             self._final_started = True
@@ -2350,9 +2389,11 @@ class BAARRouter:
             return self._tracker.check_and_reserve(amount)
         except BudgetExceeded as e:
             raise BudgetExhausted(
-                "Kill-switch activated: a concurrent call reserved the remaining budget first "
-                f"(${self.remaining:.6f} left). Request rejected locally with zero network calls.",
+                "Kill-switch activated: the budget cannot hold this call; a concurrent call may "
+                f"have reserved it first (${self.remaining:.6f} left). "
+                "Request rejected locally with zero network calls.",
                 remaining=self.remaining,
+                scope=e.scope,
             ) from e
 
     def _warn_if_unpriced(self, model: str, mode: str) -> None:
