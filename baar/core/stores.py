@@ -113,6 +113,10 @@ class BudgetStore:
 
 # ── In-memory (default, backward-compatible) ──────────────────────────────────
 
+_shared_memory: "dict[str, MemoryBudgetStore]" = {}
+_shared_memory_guard = threading.Lock()
+
+
 class MemoryBudgetStore(BudgetStore):
     """
     Thread-safe in-memory store.  Data is lost on process exit.
@@ -122,30 +126,92 @@ class MemoryBudgetStore(BudgetStore):
     def __init__(self) -> None:
         self._spent: float = 0.0
         self._lock = threading.Lock()
+        self._namespace: Optional[str] = None
+        self._leases: dict = {}   # lease id -> (amount, expiry on time.monotonic())
+
+    def for_namespace(self, namespace: str) -> "MemoryBudgetStore":
+        """
+        The process-wide in-memory budget called ``namespace``: every router in
+        this process that asks for the same name gets the same store (used for
+        BudgetLimit, e.g. one user's cap shared by all of that user's runs).
+        """
+        with _shared_memory_guard:
+            store = _shared_memory.get(namespace)
+            if store is None:
+                store = MemoryBudgetStore()
+                store._namespace = namespace
+                _shared_memory[namespace] = store
+            return store
+
+    supports_leases = True
+
+    def _held(self) -> float:
+        """Sum of unexpired leases; drops expired ones. Call with the lock held."""
+        if not self._leases:
+            return 0.0
+        now = time.monotonic()
+        for lease_id in [k for k, (_, exp) in self._leases.items() if exp <= now]:
+            del self._leases[lease_id]
+        return sum(amount for amount, _ in self._leases.values())
 
     def get_spent(self) -> float:
         with self._lock:
-            return self._spent
+            return self._spent + self._held()
+
+    def get_reserved(self) -> float:
+        with self._lock:
+            return self._held()
 
     def add_spent(self, amount: float) -> float:
         with self._lock:
             self._spent += amount
-            return self._spent
+            return self._spent + self._held()
 
     def set_spent(self, value: float) -> None:
+        """Overwrite the spend; drops leases so get_spent() == value."""
         with self._lock:
             self._spent = float(value)
+            self._leases.clear()
 
     def reset(self) -> None:
-        with self._lock:
-            self._spent = 0.0
+        self.set_spent(0.0)
 
     def atomic_check_and_reserve(self, total_budget: float, amount: float) -> bool:
         with self._lock:
-            if self._spent + amount <= total_budget:
+            if self._spent + self._held() + amount <= total_budget:
                 self._spent += amount
                 return True
             return False
+
+    def reserve_lease(self, total_budget: float, amount: float, ttl: float) -> Optional[str]:
+        with self._lock:
+            if self._spent + self._held() + amount > total_budget:
+                return None
+            lease_id = uuid.uuid4().hex
+            self._leases[lease_id] = (float(amount), time.monotonic() + float(ttl))
+            return lease_id
+
+    def extend_lease(self, lease_id: str, total_budget: float, extra: float, ttl: float) -> bool:
+        with self._lock:
+            held = self._held()
+            if lease_id not in self._leases or self._spent + held + extra > total_budget:
+                return False
+            amount, _ = self._leases[lease_id]
+            self._leases[lease_id] = (amount + float(extra), time.monotonic() + float(ttl))
+            return True
+
+    def renew_lease(self, lease_id: str, ttl: float) -> bool:
+        with self._lock:
+            self._held()
+            if lease_id not in self._leases:
+                return False
+            amount, _ = self._leases[lease_id]
+            self._leases[lease_id] = (amount, time.monotonic() + float(ttl))
+            return True
+
+    def release_lease(self, lease_id: str, amount: float) -> None:
+        with self._lock:
+            self._leases.pop(lease_id, None)
 
 
 # ── JSON file ──────────────────────────────────────────────────────────────────
@@ -173,6 +239,10 @@ class FileBudgetStore(BudgetStore):
         self._namespace = namespace
         self._lock = threading.Lock()
         self._ensure_file()
+
+    def for_namespace(self, namespace: str) -> "FileBudgetStore":
+        """Same file, another budget."""
+        return FileBudgetStore(self._path, namespace=namespace)
 
     # ── internal helpers ───────────────────────────────────────────────────────
 
@@ -289,6 +359,10 @@ class SQLiteBudgetStore(BudgetStore):
         self._namespace = namespace
         self._lock = _sqlite_lock(self._db_path)
         self._init_db()
+
+    def for_namespace(self, namespace: str) -> "SQLiteBudgetStore":
+        """Same database, another budget."""
+        return SQLiteBudgetStore(self._db_path, namespace=namespace)
 
     # ── internal helpers ───────────────────────────────────────────────────────
 

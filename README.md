@@ -483,10 +483,40 @@ router = BAARRouter(budget=5.00, store=store, call_timeout=60)
 - **No double spending.** The check and the reservation happen in one step on the server (a Lua script in Redis, a row lock in PostgreSQL), so two workers can never both take the last dollar.
 - **A crashed worker does not lock the budget.** Before each call Baar reserves the call's worst-case cost as a *lease*. If the worker dies mid-call, the lease expires and the money is available again. Expiry is timed by the server's clock, so workers' clocks do not need to agree.
 - **How long a lease lasts.** By default it lasts `3 × call_timeout + 60` seconds (three attempts plus backoff), or 15 minutes without a `call_timeout`. Streaming calls renew it while chunks arrive. Set `lease_ttl=` to choose your own. A call that runs longer than its lease, such as a connection that hangs without timing out, can lose its reservation to another worker, so the budget can then be exceeded by that call's cost. Set a `call_timeout`.
-- `router.summary()["reserved"]` shows how much is currently held by calls in flight. `window=BudgetWindow.DAILY` and the other windows work with both stores.
+- `router.reserved` (or `router.budget_summary()["reserved"]`) shows how much is currently held by calls in flight. `window=BudgetWindow.DAILY` and the other windows work with both stores.
 - `SQLiteBudgetStore` uses the same leases, for several processes on one machine.
 
 PostgreSQL tables (`baar_budget_spend`, `baar_budget_leases`) are created on first use. Pass a `psycopg_pool.ConnectionPool` instead of a URL when many threads share one store.
+
+### Tenant, team and user limits
+
+A run's `budget` caps one agent run. `limits` add caps that many runs share, such as a tenant's monthly spend or a user's daily allowance:
+
+```python
+from baar import BAARRouter, BudgetExhausted, BudgetLimit, BudgetWindow, RedisBudgetStore
+
+store = RedisBudgetStore("redis://cache:6379/0", namespace=f"run:{run_id}")
+router = BAARRouter(
+    budget=0.50,                                   # this run
+    store=store,
+    limits=[
+        BudgetLimit("tenant:acme", 100.00, window=BudgetWindow.MONTHLY),
+        BudgetLimit("team:acme/search", 30.00, window=BudgetWindow.MONTHLY),
+        BudgetLimit("user:alice", 10.00, window=BudgetWindow.DAILY),
+    ],
+)
+
+try:
+    router.chat("...")
+except BudgetExhausted as e:
+    print(e.scope)   # "user:alice" when her daily limit ran out; None for the run's own budget
+```
+
+- A call is made only if it fits the run's budget **and** every limit. Its cost is charged to all of them.
+- Each limit lives in the router's store under its own name, so every run that names `"user:alice"` shares one allowance: in Redis, PostgreSQL, SQLite or a JSON file, and in memory across the routers of one process. Pass `BudgetLimit(..., store=...)` to keep a limit somewhere else.
+- `router.remaining` is the least left across the run and its limits, so downgrades and wind-down react to whichever is tightest. `router.budget_summary()` lists each limit's budget, spend, held amount and remaining, and names the tightest one in `binding_limit`.
+- Reservations are leases at every level, so a crashed worker frees the tenant's and the user's money too.
+- Levels are reserved one after another. If a later level refuses, the earlier ones are released at once, so no level is ever overspent. While that happens, for a few milliseconds, another call can be refused because of money that is about to be released.
 
 
 ## Benchmarks

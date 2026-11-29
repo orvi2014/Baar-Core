@@ -2,6 +2,30 @@
 
 All notable changes to baar-core are documented here.
 
+## [0.15.0] — 2026-11-29
+
+### Added
+- **`BudgetLimit`**: tenant, team or user caps that many runs share, on top of each run's
+  budget: `BAARRouter(budget=0.50, limits=[BudgetLimit("user:alice", 10.0, window=BudgetWindow.DAILY)])`.
+  A call must fit the run and every limit, and its cost is charged to all of them. Limits live in
+  the router's store under their own name (any backend; in memory they are shared across the
+  routers of a process) or in their own `store=`. Each limit can have its own window.
+- `BudgetExhausted.scope` and `BudgetExceeded.scope` name the limit that ran out (`None` for the
+  run's own budget), and the message says so.
+- `BAARRouter.reserved` and `BAARRouter.budget_summary()` (spend, held money, remaining, and one
+  entry per limit). `BudgetTracker.binding_scope` and `limits_summary()`.
+- `for_namespace(name)` on the memory, JSON-file and SQLite stores.
+
+### Changed
+- With limits, `remaining` is the least left across the run and its limits, and `utilization` the
+  highest share used, so budget pressure, downgrades, wind-down and alerts follow the tightest.
+- `MemoryBudgetStore` reservations are leases too (`reserved` reports them).
+- A fallback model that costs more now holds its extra cost as a separate lease.
+
+### Fixed
+- The 0.14.0 README pointed to `router.summary()["reserved"]`, which does not exist; use
+  `router.reserved` or `router.budget_summary()`.
+
 ## [0.14.0] — 2026-11-13
 
 ### Added
