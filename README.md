@@ -17,22 +17,27 @@ pip install baar-core
 ```
 
 
-> I left an agent loop running overnight.
-> Woke up to a **$47 bill** — 20,000 GPT-4o tokens answering "what time is it?" queries.
+> An agent loop that resends a 30,000-token context on every turn reads
+> 30 million input tokens in 1,000 turns. On GPT-4o that is **about $75**,
+> and nothing stops it.
 >
-> Baar-Core would have stopped it at **$0.10**. Before the first overage call.
-> No network request made. **$0 spent.**
+> With `budget=0.10`, Baar-Core refuses the first call that would go past
+> **$0.10**. The refused call is never sent, so it costs nothing.
 
 ```python
 from baar import BAARRouter
 
 router = BAARRouter(budget=0.10)          # hard cap: $0.10 total
+# Optional: each call goes to a cheap or a capable model by difficulty
 router.chat("What time is it?")           # → cheap model, ~$0.0001
 router.chat("Write a CUDA matmul kernel") # → capable model if budget allows
 # budget exhausted → raises BudgetExhausted, zero API calls made
 ```
 
-> 84–94% cost reduction in benchmarks — [see benchmarks](#benchmarks)
+> Routing saved 38.6% (HumanEval) to 87.1% (GSM8K) against always using the
+> big model in a 200-task simulated run, and 91–94% in a 10-task live run.
+> Coding tasks save least, because the router sends more of them to the big
+> model. [See benchmarks](#benchmarks)
 
 
 ## Built for
@@ -51,6 +56,10 @@ LiteLLM's budget manager, Portkey rate limits, provider spend alerts — they al
 Helicone observes the disaster. Portkey rate-limits after the fact. **Baar prevents it.**
 
 **Baar-Core is a local kill-switch.** Before each call, it estimates the cost. If the remaining budget is too low, it raises an exception **locally** — no DNS lookup, no TCP connection, no token consumed. The call never leaves your machine.
+
+**Two features, one is the core.** The budget cap is the product. Routing is optional: it picks a cheaper model when a task is easy, so the budget lasts longer. The cap holds whether routing is on or not.
+
+**Baar-Core and noburn.** Baar-Core is the free, open-source library (MIT) and runs entirely in your process. [noburn](https://noburn.dev) is a separate hosted service for teams that want server-side budgets and a dashboard. You don't need noburn to use Baar-Core.
 
 
 ## How it works
