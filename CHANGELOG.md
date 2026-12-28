@@ -2,6 +2,14 @@
 
 All notable changes to baar-core are documented here.
 
+## [0.15.1] — 2026-12-28
+
+### Documentation
+- README: replaced the cost example whose numbers did not add up with a worked one, reported the
+  full benchmark range (38.6%–87.1% simulated, 91–94% in a 10-task live run) instead of 84–94%,
+  led with the budget cap and described routing as optional, and explained that noburn is a
+  separate hosted service. No code changes.
+
 ## [0.15.0] — 2026-11-29
 
 ### Added
