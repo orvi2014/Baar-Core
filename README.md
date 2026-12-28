@@ -16,6 +16,12 @@ Pre-flight runtime governance for LLM agents. Enforces hard execution limits loc
 pip install baar-core
 ```
 
+![An agent loop with a $0.05 budget: four calls go through, the fifth is refused before it is sent](https://raw.githubusercontent.com/orvi2014/Baar-Core/main/docs/demo/demo.gif)
+
+<sub>Provider replies are simulated so the demo needs no API key; token counts, costs and the refusal are real. Source: [docs/demo/runaway_agent.py](https://github.com/orvi2014/Baar-Core/blob/main/docs/demo/runaway_agent.py).</sub>
+
+If Baar-Core saves you money, a ⭐ helps other people find it.
+
 
 > An agent loop that resends a 30,000-token context on every turn reads
 > 30 million input tokens in 1,000 turns. On GPT-4o that is **about $75**,
